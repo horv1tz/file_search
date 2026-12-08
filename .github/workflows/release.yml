@@ -41,11 +41,16 @@ jobs:
             os: ubuntu-latest
             rustflags: ""
           - name: macos-arm64
-            os: macos-latest
+            os: macos-15-intel
+            target: aarch64-apple-darwin
             rustflags: ""
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ env.TAG }}
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
         with:
           key: release-${{ matrix.name }}
@@ -58,12 +63,12 @@ jobs:
         run: python scripts/fetch_ocr_models.py
 
       - name: Тесты
-        run: cargo test --release
+        run: cargo test --locked --release
         env:
           RUSTFLAGS: ${{ matrix.rustflags }}
 
       - name: Сборка
-        run: cargo build --release
+        run: cargo build --locked --release ${{ matrix.target && format('--target {0}', matrix.target) || '' }}
         env:
           RUSTFLAGS: ${{ matrix.rustflags }}
 
@@ -82,7 +87,13 @@ jobs:
         shell: bash
         run: |
           mkdir -p dist "pkg/fsearch-$TAG-${{ matrix.name }}"
-          cp target/release/fsearch-gui target/release/fsearch README.md LICENSE "pkg/fsearch-$TAG-${{ matrix.name }}/"
+          bin_dir=target/release
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            bin_dir=target/aarch64-apple-darwin/release
+            lipo -verify_arch arm64 "$bin_dir/fsearch"
+            lipo -verify_arch arm64 "$bin_dir/fsearch-gui"
+          fi
+          cp "$bin_dir/fsearch-gui" "$bin_dir/fsearch" README.md LICENSE "pkg/fsearch-$TAG-${{ matrix.name }}/"
           tar -czf "dist/fsearch-$TAG-${{ matrix.name }}.tar.gz" -C pkg "fsearch-$TAG-${{ matrix.name }}"
 
       - uses: actions/upload-artifact@v4
@@ -98,6 +109,8 @@ jobs:
     if: github.event_name == 'push' || github.event.inputs.publish == 'true'
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ env.TAG }}
       - uses: actions/download-artifact@v4
         with:
           pattern: dist-*
@@ -133,7 +146,7 @@ jobs:
 
           Быстрый старт: запустите `fsearch-gui`, выберите диск или папку — программа проиндексирует файлы и найдёт их по названию и по тексту внутри (Word, Excel, PowerPoint, PDF, текст).
           TABLE
-            echo "Подробности — в [README](https://github.com/${{ github.repository }}/blob/${{ github.sha }}/README.md)."
+            echo "Подробности — в [README](https://github.com/${{ github.repository }}/blob/$TAG/README.md)."
           } > release-notes.md
           cat release-notes.md
 
