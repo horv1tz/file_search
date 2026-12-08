@@ -62,9 +62,11 @@ jobs:
       - name: Модели распознавания
         run: python scripts/fetch_ocr_models.py
 
+      # На Intel Mac тесты запускаются нативно, а релизные бинарники собираются только для arm64.
       - name: Тесты
-        run: cargo test --locked --release
+        run: cargo test --locked ${{ matrix.target && '--profile test' || '--release' }}
         env:
+          CARGO_PROFILE_TEST_DEBUG: "0"
           RUSTFLAGS: ${{ matrix.rustflags }}
 
       - name: Сборка
