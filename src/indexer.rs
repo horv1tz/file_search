@@ -619,7 +619,15 @@ fn run_inner(
     let now = now_secs();
     let retry_base = opts.retry_after.as_secs();
     // Распознавание включено и в системе есть чем: сканы, записанные без текста, перечитываются.
-    let ocr_on = opts.limits.ocr && crate::extract::ocr::available();
+    let ocr_on = if opts.limits.ocr {
+        let info = crate::extract::ocr::engine_info_for(opts.limits.ocr_device);
+        if opts.limits.ocr_device == crate::extract::ocr::Device::Gpu && !info.available {
+            anyhow::bail!("{}", info.note);
+        }
+        info.available
+    } else {
+        false
+    };
     'roots: for (root_index, root) in roots.iter().enumerate() {
         let mut files_here = 0u64;
         let walker = WalkDir::new(root)

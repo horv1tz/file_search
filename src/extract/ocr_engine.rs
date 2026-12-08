@@ -1,6 +1,6 @@
 //! Собственный OCR-движок: PaddleOCR PP-OCRv5 (детектор DBNet + CTC-распознаватель) на чистом Rust.
 //!
-//! Единственная зависимость: `rten` (+ `rten-tensor`; чистый Rust, MIT/Apache-2.0). Без C/C++, без DLL.
+//! Инференс выполняет RTen на CPU или ONNX Runtime на GPU.
 //! Вход: RGBA-пиксели страницы. Выход: текст, строки через '\n', порядок чтения
 //! сверху вниз / слева направо, колонки — одна за другой.
 //!
@@ -76,12 +76,63 @@ impl Default for Options {
 }
 
 pub struct Engine {
-    det: Model,
-    rec: Model,
+    det: InferenceModel,
+    rec: InferenceModel,
     dict: Vec<String>,
     opts: Options,
     /// Пул потоков для внутренних вычислений модели (None — общий пул rten).
     pool: Option<Arc<ThreadPool>>,
+}
+
+enum InferenceModel {
+    Cpu(Model),
+    #[cfg(any(target_os = "linux", windows))]
+    Gpu(Mutex<ort::session::Session>),
+}
+
+#[cfg(any(target_os = "linux", windows))]
+fn init_gpu_runtime(path: &std::path::Path) -> anyhow::Result<()> {
+    use anyhow::Context;
+    use ort::sys::{ORT_API_VERSION, OrtApiBase};
+    use std::sync::OnceLock;
+
+    static LIBRARY: OnceLock<libloading::Library> = OnceLock::new();
+    // Load only the runtime explicitly configured by the user. ort's loader
+    // needs an initialized API to construct errors, including DLL load errors.
+    let library = unsafe { libloading::Library::new(path) }
+        .with_context(|| format!("Не удалось открыть ONNX Runtime: {}", path.display()))?;
+    // SAFETY: OrtGetApiBase has this signature in the ONNX Runtime C API.
+    // The returned table is valid for as long as the library stays loaded.
+    let api = unsafe {
+        let get_base = library.get::<unsafe extern "system" fn() -> *const OrtApiBase>(b"OrtGetApiBase")?;
+        let base = get_base().as_ref().context("ONNX Runtime не вернул таблицу API.")?;
+        (base.GetApi)(ORT_API_VERSION).as_ref().cloned().context("Требуется ONNX Runtime 1.22 или новее.")?
+    };
+    LIBRARY.set(library).map_err(|_| anyhow::anyhow!("ONNX Runtime уже загружен."))?;
+    anyhow::ensure!(ort::set_api(api), "ONNX Runtime уже настроен.");
+    ort::init().commit();
+    Ok(())
+}
+
+#[cfg(any(target_os = "linux", windows))]
+fn gpu_session(bytes: &[u8]) -> anyhow::Result<InferenceModel> {
+    use ort::ep::ExecutionProvider;
+
+    #[cfg(target_os = "linux")]
+    let provider = ort::ep::CUDA::default();
+    #[cfg(windows)]
+    let provider = ort::ep::DirectML::default();
+
+    anyhow::ensure!(provider.is_available()?, "{} отсутствует в ONNX Runtime.", provider.name());
+    let provider = provider.build();
+
+    // DirectML requires sequential execution and disabled memory patterns.
+    let mut builder = ort::session::Session::builder()?
+        .with_parallel_execution(false)
+        .and_then(|b| b.with_memory_pattern(false))
+        .and_then(|b| b.with_execution_providers([provider.error_on_failure()]))
+        .map_err(ort::Error::<()>::from)?;
+    Ok(InferenceModel::Gpu(Mutex::new(builder.commit_from_memory(bytes)?)))
 }
 
 /// Высота входа распознавателя (зашита в модель PP-OCRv5).
@@ -96,6 +147,23 @@ impl Engine {
     pub fn load_with(det: &[u8], rec: &[u8], dict: &[u8], opts: Options) -> Result<Engine> {
         let det = Model::load(det.to_vec()).map_err(|e| format!("детектор: {e}"))?;
         let rec = Model::load(rec.to_vec()).map_err(|e| format!("распознаватель: {e}"))?;
+        Self::from_models(InferenceModel::Cpu(det), InferenceModel::Cpu(rec), dict, opts)
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    pub(crate) fn load_gpu(det: &[u8], rec: &[u8], dict: &[u8]) -> anyhow::Result<Self> {
+        let path = std::env::var_os("ORT_DYLIB_PATH").map(std::path::PathBuf::from);
+        let path = path
+            .filter(|path| path.is_absolute())
+            .ok_or_else(|| anyhow::anyhow!("Укажите абсолютный путь к ONNX Runtime в ORT_DYLIB_PATH."))?;
+        init_gpu_runtime(&path)?;
+        let engine = Self::from_models(gpu_session(det)?, gpu_session(rec)?, dict, Options::default())?;
+        let (shape, _) = engine.run(&engine.det, vec![0.0; 3 * 64 * 64], [1, 3, 64, 64])?;
+        anyhow::ensure!(shape.len() == 4, "Неожиданная форма выхода детектора: {shape:?}");
+        Ok(engine)
+    }
+
+    fn from_models(det: InferenceModel, rec: InferenceModel, dict: &[u8], opts: Options) -> Result<Self> {
         let text = std::str::from_utf8(dict).map_err(|e| format!("словарь не UTF-8: {e}"))?;
         let mut dict: Vec<String> = text.split('\n').map(|l| l.trim_end_matches('\r').to_string()).collect();
         if dict.last().is_some_and(|l| l.is_empty()) {
@@ -123,12 +191,25 @@ impl Engine {
         Ok(e)
     }
 
-    fn run(&self, m: &Model, data: Vec<f32>, shape: [usize; 4]) -> Result<(Vec<usize>, Vec<f32>)> {
-        let x = NdTensor::<f32, 4>::from_data(shape, data);
-        let opts = RunOptions::default().with_thread_pool(self.pool.clone());
-        let out = m.run_one(x.view().into(), Some(opts)).map_err(|e| format!("инференс: {e}"))?;
-        let t: Tensor<f32> = out.try_into().map_err(|_| "неожиданный тип выхода")?;
-        Ok((t.shape().to_vec(), t.to_vec()))
+    fn run(&self, model: &InferenceModel, data: Vec<f32>, shape: [usize; 4]) -> Result<(Vec<usize>, Vec<f32>)> {
+        match model {
+            InferenceModel::Cpu(model) => {
+                let input = NdTensor::<f32, 4>::from_data(shape, data);
+                let opts = RunOptions::default().with_thread_pool(self.pool.clone());
+                let output = model.run_one(input.view().into(), Some(opts)).map_err(|e| format!("инференс: {e}"))?;
+                let tensor: Tensor<f32> = output.try_into().map_err(|_| "неожиданный тип выхода")?;
+                Ok((tensor.shape().to_vec(), tensor.to_vec()))
+            }
+            #[cfg(any(target_os = "linux", windows))]
+            InferenceModel::Gpu(session) => {
+                let gpu_error = |e: ort::Error| OcrError(format!("инференс на GPU: {e}"));
+                let input = ort::value::Tensor::from_array((shape, data.into_boxed_slice())).map_err(gpu_error)?;
+                let mut session = session.lock().map_err(|_| "сессия GPU недоступна после сбоя")?;
+                let outputs = session.run(ort::inputs![input]).map_err(gpu_error)?;
+                let (shape, values) = outputs[0].try_extract_tensor::<f32>().map_err(gpu_error)?;
+                Ok((shape.iter().map(|&dim| dim as usize).collect(), values.to_vec()))
+            }
+        }
     }
 
     /// Распознать страницу. `rgba` — width*height*4 байт.

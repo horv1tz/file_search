@@ -122,13 +122,20 @@ pub struct Limits {
     pub max_file_size: u64,
     /// Распознавать текст на сканах (PDF без текстового слоя), если в системе есть чем.
     pub ocr: bool,
+    pub ocr_device: ocr::Device,
     /// Сколько страниц одного файла распознавать: остальные не читаются (распознавание медленное).
     pub ocr_max_pages: usize,
 }
 
 impl Default for Limits {
     fn default() -> Self {
-        Limits { max_text_bytes: 16 << 20, max_file_size: 512 << 20, ocr: false, ocr_max_pages: 30 }
+        Limits {
+            max_text_bytes: 16 << 20,
+            max_file_size: 512 << 20,
+            ocr: false,
+            ocr_device: ocr::Device::Auto,
+            ocr_max_pages: 30,
+        }
     }
 }
 

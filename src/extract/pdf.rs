@@ -52,7 +52,7 @@ const OCR_TARGET_PX: f32 = 3300.0;
 const OCR_MAX_SECONDS: u64 = 180;
 
 pub fn extract(path: &Path, out: &mut Doc, limits: &Limits) -> Result<()> {
-    let recognizer = if limits.ocr { ocr::system_recognizer() } else { None };
+    let recognizer = if limits.ocr { ocr::recognizer_for(limits.ocr_device) } else { None };
     extract_with(path, out, limits.ocr_max_pages, recognizer)
 }
 
@@ -487,7 +487,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("spravka.pdf");
         make_jpeg_scan_pdf(&path, include_bytes!("../../tests/fixtures/scan_spravka.jpg"));
-        let limits = Limits { ocr: true, ..Limits::default() };
+        let limits = Limits { ocr: true, ocr_device: ocr::Device::Cpu, ..Limits::default() };
         let e = extract_file(&path, std::fs::metadata(&path).unwrap().len(), &limits);
         assert_eq!(e.status, Status::Recognized, "{e:?}");
         let text = e.text.to_lowercase();

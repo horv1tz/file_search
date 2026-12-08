@@ -264,30 +264,44 @@ fn folders_tab(ui: &mut Ui, app: &mut App, pal: &Palette, actions: &mut Vec<Acti
 // ------------------------------------------------------------------ поиск
 
 /// Распознавание текста на сканах: переключатель, пояснение и состояние движка.
-/// Состояние читается из `engine_info()` только здесь.
 fn ocr_setting(ui: &mut Ui, app: &mut App, pal: &Palette) {
-    let info = file_search::extract::ocr::engine_info();
+    use file_search::extract::ocr::{Device, engine_info_for};
+
     theme::setting_row(
         ui,
         pal,
         "Распознавать текст на сканах",
-        "Находит слова в PDF, где вместо текста — картинки (сканы, фотографии страниц). Это медленно: страница занимает около секунды, поэтому первая индексация сканов дольше. Без распознавания такие файлы находятся только по имени.",
+        "Ищет слова внутри отсканированных PDF. Распознавание увеличивает время индексации.",
         |ui| {
-            if info.available {
-                theme::toggle(ui, pal, &mut app.settings.ocr);
-            } else {
-                // Движка нет: показываем выключенным и недоступным, сохранённое значение не трогаем.
-                ui.add_enabled_ui(false, |ui| theme::toggle(ui, pal, &mut false));
-            }
+            theme::toggle(ui, pal, &mut app.settings.ocr);
         },
     );
+    theme::setting_row(
+        ui,
+        pal,
+        "Устройство OCR",
+        "В режиме «Авто» используется CPU, если GPU недоступен.",
+        |ui| {
+            ui.add_enabled_ui(app.settings.ocr, |ui| {
+                egui::ComboBox::from_id_salt("ocr_device").selected_text(app.settings.ocr_device.label()).show_ui(
+                    ui,
+                    |ui| {
+                        for device in [Device::Auto, Device::Cpu, Device::Gpu] {
+                            ui.selectable_value(&mut app.settings.ocr_device, device, device.label());
+                        }
+                    },
+                );
+            });
+        },
+    );
+    if !app.settings.ocr {
+        return;
+    }
     ui.add_space(SPACE_SM);
-    let (kind, text) = if info.available && info.russian {
-        (Kind::Success, format!("Распознавание готово к работе · язык: {}", info.language))
-    } else if info.available {
-        (Kind::Error, info.note.clone())
-    } else {
-        (Kind::Error, format!("Распознавание недоступно. {}", info.note))
+    let info = engine_info_for(app.settings.ocr_device);
+    let (kind, text) = match info.backend {
+        Some(backend) if info.note.is_empty() => (Kind::Success, format!("{backend} · {}", info.language)),
+        _ => (Kind::Error, info.note),
     };
     let (fg, bg) = match kind {
         Kind::Success => (pal.ok, pal.ok_soft),

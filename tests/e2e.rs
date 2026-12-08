@@ -510,3 +510,27 @@ fn group_counts_are_computed_in_parallel_and_match_plain_searches() {
     let all = SearchOptions::default();
     assert_eq!(searcher.count_groups(&all, &groups).unwrap(), [2, 2, 1, 0]);
 }
+
+#[test]
+fn cli_ocr_device_handles_unavailable_gpu() {
+    use std::process::Command;
+
+    let env = Env::new();
+    for device in ["auto", "cpu", "gpu"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_fsearch"))
+            .env("ORT_DYLIB_PATH", env.index.path().join("missing-onnxruntime"))
+            .arg("--index-dir")
+            .arg(env.index.path())
+            .args(["index", "--ocr-device", device])
+            .arg(env.root())
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.success(), device != "gpu", "{device}: {stderr}");
+        if device == "gpu" {
+            assert!(stderr.contains("GPU") || stderr.contains("Модели"), "{stderr}");
+        } else if cfg!(ocr_embedded) {
+            assert!(stderr.contains("CPU (RTen)"), "{stderr}");
+        }
+    }
+}

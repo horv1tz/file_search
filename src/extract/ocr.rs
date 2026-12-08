@@ -1,6 +1,6 @@
 //! Распознавание текста на картинках (сканы PDF).
 //!
-//! Собственный движок ([`super::ocr_engine`]): модели PaddleOCR (русский и английский) запускает `rten`, чистый Rust.
+//! Собственный движок ([`super::ocr_engine`]): модели PaddleOCR (русский и английский) работают через RTen или ONNX Runtime.
 //! Он не зависит от языковых пакетов системы и работает одинаково в Windows, Linux и macOS, без интернета.
 //! Модели (около 13 МБ) встраиваются в exe при сборке выпуска; в обычной сборке их можно положить в папку данных
 //! (`<данные>/file_search/ocr/`: `det.onnx`, `rec.onnx`, `dict.txt`).
@@ -8,7 +8,7 @@
 //! Всё, что умеет только движок, спрятано за [`Recognizer`]: остальной код (выбор страниц, лимиты, статусы)
 //! проверяется подменой распознавателя.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
 
 use anyhow::{Result, bail};
@@ -23,10 +23,30 @@ pub struct Frame<'a> {
 /// Распознаватель: возвращает текст картинки, строки разделены переводом строки.
 pub type Recognizer<'a> = dyn Fn(&Frame) -> Result<String> + 'a;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum Device {
+    #[default]
+    Auto,
+    Cpu,
+    Gpu,
+}
+
+impl Device {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Авто",
+            Self::Cpu => "CPU",
+            Self::Gpu => "GPU",
+        }
+    }
+}
+
 /// Что умеет распознавание на этом компьютере.
 #[derive(Debug, Clone)]
 pub struct EngineInfo {
     pub available: bool,
+    pub backend: Option<&'static str>,
     /// Языки, которыми программа читает сканы; пусто, если распознавания нет.
     pub language: String,
     /// Читает ли движок русский текст (с нашими моделями — да).
@@ -37,10 +57,33 @@ pub struct EngineInfo {
     pub note: String,
 }
 
-/// Сведения о распознавании. Определяются один раз за запуск (создание движка не бесплатно).
-pub fn engine_info() -> &'static EngineInfo {
-    static INFO: OnceLock<EngineInfo> = OnceLock::new();
-    INFO.get_or_init(backend::info)
+/// Сведения о распознавании в режиме по умолчанию.
+pub fn engine_info() -> EngineInfo {
+    engine_info_for(Device::Auto)
+}
+
+pub fn engine_info_for(device: Device) -> EngineInfo {
+    let mut info = backend::info();
+    if !info.available || device == Device::Cpu {
+        return info;
+    }
+    if device == Device::Auto && AUTO_GPU_FAILED.load(Ordering::Relaxed) {
+        info.note = "Ошибка при распознавании на GPU. Используется CPU.".into();
+        return info;
+    }
+    match backend::gpu() {
+        Ok(_) => info.backend = Some(backend::GPU_NAME),
+        Err(reason) if device == Device::Gpu => {
+            info.available = false;
+            info.backend = None;
+            info.language.clear();
+            info.russian = false;
+            info.languages.clear();
+            info.note = reason.to_string();
+        }
+        Err(_) => {}
+    }
+    info
 }
 
 pub fn available() -> bool {
@@ -54,6 +97,7 @@ const MAX_PARALLEL: usize = 1;
 /// тормозить индексацию остальных файлов.
 const MAX_CONSECUTIVE_FAILURES: usize = 3;
 
+static AUTO_GPU_FAILED: AtomicBool = AtomicBool::new(false);
 static FAILURES: AtomicUsize = AtomicUsize::new(0);
 
 struct Gate {
@@ -90,10 +134,26 @@ impl Drop for Permit {
 
 /// Распознавание собственным движком, с ограничением числа одновременных страниц и защитой от серии сбоев.
 pub fn system(frame: &Frame) -> Result<String> {
+    recognize(Device::Auto, frame)
+}
+
+fn recognize(device: Device, frame: &Frame) -> Result<String> {
+    let _permit = Permit::acquire();
+    if device == Device::Gpu {
+        return backend::recognize_gpu(frame);
+    }
+    if device == Device::Auto && !AUTO_GPU_FAILED.load(Ordering::Relaxed) && backend::gpu().is_ok() {
+        match backend::recognize_gpu(frame) {
+            Ok(text) => return Ok(text),
+            Err(error) => {
+                AUTO_GPU_FAILED.store(true, Ordering::Relaxed);
+                eprintln!("OCR: ошибка GPU ({error:#}). Используется CPU.");
+            }
+        }
+    }
     if FAILURES.load(Ordering::Relaxed) >= MAX_CONSECUTIVE_FAILURES {
         bail!("распознавание отключено до перезапуска после нескольких ошибок подряд");
     }
-    let _permit = Permit::acquire();
     match backend::recognize(frame) {
         Ok(text) => {
             FAILURES.store(0, Ordering::Relaxed);
@@ -108,12 +168,21 @@ pub fn system(frame: &Frame) -> Result<String> {
 
 /// Распознаватель, если модели найдены.
 pub fn system_recognizer() -> Option<&'static Recognizer<'static>> {
-    available().then_some(&system)
+    recognizer_for(Device::Auto)
+}
+
+pub fn recognizer_for(device: Device) -> Option<&'static Recognizer<'static>> {
+    match device {
+        Device::Gpu => Some(&|frame| recognize(Device::Gpu, frame)),
+        Device::Auto if backend::models_present() => Some(&system),
+        Device::Cpu if backend::models_present() => Some(&|frame| recognize(Device::Cpu, frame)),
+        _ => None,
+    }
 }
 
 mod backend {
     use std::path::PathBuf;
-    use std::sync::{Arc, OnceLock};
+    use std::sync::OnceLock;
 
     use anyhow::{Result, anyhow};
 
@@ -132,30 +201,52 @@ mod backend {
         dirs::data_local_dir().unwrap_or_else(|| PathBuf::from(".")).join("file_search").join("ocr")
     }
 
-    fn load() -> Result<Engine, String> {
+    fn with_models<T>(load: impl FnOnce(&[u8], &[u8], &[u8]) -> Result<T>) -> Result<T> {
         #[cfg(ocr_embedded)]
-        let engine = Engine::load_with(DET, REC, DICT, Options::default());
+        return load(DET, REC, DICT);
         #[cfg(not(ocr_embedded))]
-        let engine = {
+        {
             let dir = models_dir();
             let read = |name: &str| {
-                std::fs::read(dir.join(name)).map_err(|e| format!("нет файла {} ({e})", dir.join(name).display()))
+                std::fs::read(dir.join(name)).map_err(|e| anyhow!("нет файла {} ({e})", dir.join(name).display()))
             };
-            let (det, rec, dict) = (read("det.onnx")?, read("rec.onnx")?, read("dict.txt")?);
-            Engine::load_with(&det, &rec, &dict, Options::default())
-        };
-        engine.map_err(|e| format!("не удалось загрузить модели распознавания: {e}"))
+            load(&read("det.onnx")?, &read("rec.onnx")?, &read("dict.txt")?)
+        }
     }
 
-    /// Один движок на процесс: у него свой пул потоков, и модели занимают память.
-    fn engine() -> Result<&'static Arc<Engine>, &'static str> {
-        static ENGINE: OnceLock<Result<Arc<Engine>, String>> = OnceLock::new();
-        ENGINE.get_or_init(|| load().map(Arc::new)).as_ref().map_err(|e| e.as_str())
+    fn engine() -> Result<&'static Engine, &'static str> {
+        static ENGINE: OnceLock<Result<Engine, String>> = OnceLock::new();
+        ENGINE
+            .get_or_init(|| {
+                with_models(|det, rec, dict| Ok(Engine::load_with(det, rec, dict, Options::default())?))
+                    .map_err(|e| format!("не удалось загрузить модели распознавания: {e:#}"))
+            })
+            .as_ref()
+            .map_err(String::as_str)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub const GPU_NAME: &str = "GPU (CUDA)";
+    #[cfg(windows)]
+    pub const GPU_NAME: &str = "GPU (DirectML)";
+    #[cfg(not(any(target_os = "linux", windows)))]
+    pub const GPU_NAME: &str = "GPU";
+
+    pub fn gpu() -> Result<&'static Engine, &'static str> {
+        #[cfg(any(target_os = "linux", windows))]
+        {
+            static GPU: OnceLock<Result<Engine, String>> = OnceLock::new();
+            GPU.get_or_init(|| with_models(Engine::load_gpu).map_err(|e| format!("{GPU_NAME} недоступен: {e:#}")))
+                .as_ref()
+                .map_err(String::as_str)
+        }
+        #[cfg(not(any(target_os = "linux", windows)))]
+        Err("Для этой платформы GPU-распознавание недоступно.")
     }
 
     /// Модели на месте (встроены или лежат в папке данных). Сами модели при этом не загружаются: движок занимает
     /// около 100–250 МБ памяти и поднимается только при первом распознавании.
-    fn models_present() -> bool {
+    pub fn models_present() -> bool {
         if cfg!(ocr_embedded) {
             return true;
         }
@@ -167,6 +258,7 @@ mod backend {
         if models_present() {
             EngineInfo {
                 available: true,
+                backend: Some("CPU (RTen)"),
                 language: "русский и английский".to_string(),
                 russian: true,
                 languages: vec!["русский".to_string(), "английский".to_string()],
@@ -175,6 +267,7 @@ mod backend {
         } else {
             EngineInfo {
                 available: false,
+                backend: None,
                 language: String::new(),
                 russian: false,
                 languages: Vec::new(),
@@ -185,6 +278,11 @@ mod backend {
                 ),
             }
         }
+    }
+
+    pub fn recognize_gpu(frame: &Frame) -> Result<String> {
+        let engine = gpu().map_err(|e| anyhow!("{e}"))?;
+        Ok(engine.recognize(frame.rgba, frame.width, frame.height)?)
     }
 
     pub fn recognize(frame: &Frame) -> Result<String> {

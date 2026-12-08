@@ -94,6 +94,7 @@ pub struct Settings {
     pub skipped_version: Option<String>,
     /// Распознавать текст на сканах (PDF-картинки), если в системе есть распознавание.
     pub ocr: bool,
+    pub ocr_device: file_search::extract::ocr::Device,
     /// Состояние формы поиска на момент выхода.
     pub form: SavedForm,
     /// Недавние запросы, новые первыми (не больше [`HISTORY_MAX`], без повторов).
@@ -109,6 +110,7 @@ pub struct IndexParams {
     pub load: Load,
     pub watch: bool,
     pub ocr: bool,
+    pub ocr_device: file_search::extract::ocr::Device,
     pub default_excludes: bool,
     pub max_text_mb: usize,
     pub rescan_minutes: u64,
@@ -133,6 +135,7 @@ impl Default for Settings {
             last_update_check: 0,
             skipped_version: None,
             ocr: true,
+            ocr_device: Default::default(),
             form: SavedForm::default(),
             history: Vec::new(),
         }
@@ -177,6 +180,7 @@ impl Settings {
             load: self.load,
             watch: self.watch,
             ocr: self.ocr,
+            ocr_device: self.ocr_device,
             default_excludes: self.default_excludes,
             max_text_mb: self.max_text_mb,
             rescan_minutes: self.rescan_minutes,
@@ -189,6 +193,7 @@ impl Settings {
         self.load = p.load;
         self.watch = p.watch;
         self.ocr = p.ocr;
+        self.ocr_device = p.ocr_device;
         self.default_excludes = p.default_excludes;
         self.max_text_mb = p.max_text_mb;
         self.rescan_minutes = p.rescan_minutes;
@@ -313,6 +318,10 @@ mod tests {
         s.check_updates = false;
         assert_eq!(s.index_params(vec![]), before, "тема и обновления не требуют перезапуска индексации");
         s.ocr = !s.ocr;
+        assert_ne!(s.index_params(vec![]), before);
+        s.set_index_params(&before);
+        assert_eq!(s.index_params(vec![]), before);
+        s.ocr_device = file_search::extract::ocr::Device::Gpu;
         assert_ne!(s.index_params(vec![]), before);
         s.set_index_params(&before);
         assert_eq!(s.index_params(vec![]), before);

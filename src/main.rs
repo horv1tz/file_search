@@ -84,6 +84,9 @@ struct ScanArgs {
     /// Не распознавать текст на сканах PDF (по умолчанию распознаётся, если в системе есть распознавание)
     #[arg(long)]
     no_ocr: bool,
+    /// Движок распознавания сканов: авто, процессор или видеокарта.
+    #[arg(long, value_enum, default_value = "auto", env = "FSEARCH_OCR_DEVICE")]
+    ocr_device: extract::ocr::Device,
     /// Максимум текста из одного файла, МБ
     #[arg(long, default_value_t = 16, value_name = "МБ")]
     max_text_mb: usize,
@@ -93,7 +96,15 @@ struct ScanArgs {
 }
 
 impl ScanArgs {
-    fn options(&self, paths: Vec<PathBuf>, index_dir: &Path) -> indexer::Options {
+    fn options(&self, paths: Vec<PathBuf>, index_dir: &Path) -> Result<indexer::Options> {
+        if !self.no_ocr {
+            let info = extract::ocr::engine_info_for(self.ocr_device);
+            if let Some(backend) = info.backend {
+                eprintln!("OCR: {backend}");
+            } else if self.ocr_device == extract::ocr::Device::Gpu {
+                bail!("{}", info.note);
+            }
+        }
         let mut opts = indexer::Options::new(paths);
         // Каталог индекса не индексируем, даже если он лежит внутри индексируемой папки.
         opts.skip_dirs = vec![index_dir.to_path_buf()];
@@ -110,9 +121,10 @@ impl ScanArgs {
             max_text_bytes: self.max_text_mb.max(1) << 20,
             max_file_size: self.max_file_mb.max(1) << 20,
             ocr: !self.no_ocr,
+            ocr_device: self.ocr_device,
             ..Limits::default()
         };
-        opts
+        Ok(opts)
     }
 }
 
@@ -333,7 +345,7 @@ fn cmd_watch(dir: &Path, a: WatchArgs) -> Result<()> {
     extract::install_quiet_panic_hook();
     let (index, fields) = open_or_create_index(dir)?;
     let cancel = install_ctrlc()?;
-    let mut opts = WatchOptions::new(a.scan.options(a.paths, dir));
+    let mut opts = WatchOptions::new(a.scan.options(a.paths, dir)?);
     opts.rescan_every = Duration::from_secs(a.rescan_minutes.max(1) * 60);
     println!("Индекс: {}\nСлежение до Ctrl+C.", dir.display());
     watcher::watch(&index, &fields, &opts, &indexer::Silent, &watcher::log_line, &cancel)?;
@@ -347,7 +359,7 @@ fn cmd_serve(dir: &Path, a: ServeArgs) -> Result<()> {
         let (index, fields) = open_or_create_index(dir)?;
         let cancel = Arc::new(AtomicBool::new(false));
         let done = Arc::new(AtomicBool::new(false));
-        let opts = WatchOptions::new(a.scan.options(a.watch.clone(), dir));
+        let opts = WatchOptions::new(a.scan.options(a.watch.clone(), dir)?);
         {
             let (cancel, done) = (cancel.clone(), done.clone());
             std::thread::spawn(move || {
@@ -378,7 +390,7 @@ fn cmd_index(dir: &Path, a: IndexArgs) -> Result<()> {
     extract::install_quiet_panic_hook();
     let (index, fields) = open_or_create_index(dir)?;
 
-    let mut opts = a.scan.options(a.paths, dir);
+    let mut opts = a.scan.options(a.paths, dir)?;
     opts.force = a.force;
 
     let cancel = install_ctrlc()?;

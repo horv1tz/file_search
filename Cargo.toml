@@ -1,6 +1,6 @@
 [package]
 name = "file_search"
-version = "0.1.10"
+version = "0.1.11"
 edition = "2024"
 rust-version = "1.92"
 license = "MIT"
@@ -84,6 +84,15 @@ opt-level = 3
 opt-level = 3
 [profile.dev.package.rten-shape-inference]
 opt-level = 3
+
+# GPU OCR loads the installed ONNX Runtime only when requested.
+[target.'cfg(target_os = "linux")'.dependencies]
+libloading = "0.9.1"
+ort = { version = "=2.0.0-rc.12", default-features = false, features = ["std", "alternative-backend", "api-22", "cuda"] }
+
+[target.'cfg(windows)'.dependencies]
+libloading = "0.9.1"
+ort = { version = "=2.0.0-rc.12", default-features = false, features = ["std", "alternative-backend", "api-22", "directml"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
