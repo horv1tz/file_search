@@ -92,8 +92,8 @@ jobs:
           bin_dir=target/release
           if [[ "$RUNNER_OS" == macOS ]]; then
             bin_dir=target/aarch64-apple-darwin/release
-            lipo -verify_arch arm64 "$bin_dir/fsearch"
-            lipo -verify_arch arm64 "$bin_dir/fsearch-gui"
+            lipo "$bin_dir/fsearch" -verify_arch arm64
+            lipo "$bin_dir/fsearch-gui" -verify_arch arm64
           fi
           cp "$bin_dir/fsearch-gui" "$bin_dir/fsearch" README.md LICENSE "pkg/fsearch-$TAG-${{ matrix.name }}/"
           tar -czf "dist/fsearch-$TAG-${{ matrix.name }}.tar.gz" -C pkg "fsearch-$TAG-${{ matrix.name }}"
