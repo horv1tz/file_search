@@ -55,9 +55,8 @@ pub fn show(ctx: &Context, app: &mut App, actions: &mut Vec<Action>) {
     let pal = theme::palette(ctx.style().visuals.dark_mode);
     let screen = ctx.content_rect().size();
     let size = vec2((screen.x - 2.0 * SPACE_LG).min(800.0), (screen.y - 130.0).clamp(300.0, 600.0));
-    let mut open = true;
     egui::Window::new("Настройки")
-        .open(&mut open)
+        .title_bar(false)
         .collapsible(false)
         .resizable(true)
         .default_size(size)
@@ -65,6 +64,22 @@ pub fn show(ctx: &Context, app: &mut App, actions: &mut Vec<Action>) {
         .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
         .show(ctx, |ui| {
             ui.set_min_size(size);
+            egui::TopBottomPanel::top("settings_header").show_inside(ui, |ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let close = theme::close_button(ui, &pal).on_hover_text("Закрыть настройки (Esc)");
+                    let center = egui::pos2(ui.max_rect().center().x, close.rect.center().y);
+                    ui.painter().text(
+                        center,
+                        Align2::CENTER_CENTER,
+                        "Настройки",
+                        theme::font(theme::FONT_TITLE),
+                        pal.text,
+                    );
+                    if close.clicked() {
+                        actions.push(Action::CloseSettings);
+                    }
+                });
+            });
             if app.pending_changes() {
                 egui::TopBottomPanel::bottom("settings_apply")
                     .frame(Frame::new().inner_margin(Margin { left: 0, right: 0, top: SPACE_SM as i8, bottom: 0 }))
@@ -94,9 +109,6 @@ pub fn show(ctx: &Context, app: &mut App, actions: &mut Vec<Action>) {
                     );
                 });
         });
-    if !open {
-        actions.push(Action::CloseSettings);
-    }
 }
 
 fn nav(ui: &mut Ui, app: &mut App, pal: &Palette) {
